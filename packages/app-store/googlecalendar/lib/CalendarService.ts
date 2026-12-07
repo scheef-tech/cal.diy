@@ -69,6 +69,22 @@ interface GoogleCalError extends Error {
   code?: number;
 }
 
+const HANGOUT_PATCH_RETRY_DELAYS_MS = [1000, 2000, 4000];
+
+// Google signals rate limits as 429, or as 403 with reason rateLimitExceeded / userRateLimitExceeded.
+const isGoogleRateLimitError = (error: unknown): boolean => {
+  const e = error as {
+    code?: number | string;
+    status?: number;
+    response?: { status?: number };
+    errors?: { reason?: string }[];
+    message?: string;
+  } | null;
+  const status = Number(e?.response?.status ?? e?.status ?? e?.code);
+  const text = `${e?.errors?.[0]?.reason ?? ""} ${e?.message ?? ""}`;
+  return status === 429 || (status === 403 && /rate ?limit/i.test(text));
+};
+
 const isGaxiosResponse = (error: unknown): error is GaxiosResponse<calendar_v3.Schema$Event> =>
   // biome-ignore lint/suspicious/noPrototypeBuiltins: Object.hasOwn not available in all build targets
   typeof error === "object" && !!error && Object.prototype.hasOwnProperty.call(error, "config");
@@ -296,7 +312,7 @@ class GoogleCalendarService implements Calendar {
       }
 
       if (event && event.id && event.hangoutLink) {
-        await calendar.events.patch({
+        const hangoutPatch = {
           // Update the same event but this time we know the hangout link
           calendarId: selectedCalendar,
           eventId: event.id || "",
@@ -315,7 +331,30 @@ class GoogleCalendarService implements Calendar {
               uid: calEvent.uid,
             }),
           },
-        });
+        };
+        // The event already exists with its Meet link; this patch only adds it to description/location.
+        // Google often answers 403 rateLimitExceeded right after the insert, so retry, then go on
+        // without it: failing here would drop the booking reference and the confirmation emails.
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await calendar.events.patch(hangoutPatch);
+            break;
+          } catch (patchError) {
+            if (attempt < HANGOUT_PATCH_RETRY_DELAYS_MS.length && isGoogleRateLimitError(patchError)) {
+              await new Promise((resolve) => setTimeout(resolve, HANGOUT_PATCH_RETRY_DELAYS_MS[attempt]));
+              continue;
+            }
+            this.log.warn(
+              "Could not add the Meet link to the event description, keeping the event as created",
+              safeStringify({
+                eventId: event.id,
+                attempts: attempt + 1,
+                message: (patchError as Error)?.message,
+              })
+            );
+            break;
+          }
+        }
       }
 
       return {

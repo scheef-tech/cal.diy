@@ -868,6 +868,67 @@ describe("createEvent", () => {
 
     log.info("createEvent with hangoutLink patch test passed");
   });
+
+  const buildHangoutTest = (eventsPatchMock: ReturnType<typeof vi.fn>) => {
+    const calendarService = BuildCalendarService(mockCredential);
+    setFullMockOAuthManagerRequest();
+    const mockHangoutLink = "https://meet.google.com/abc-defg-hij";
+    calendarMock.calendar_v3.Calendar().events.insert = vi.fn().mockResolvedValue({
+      data: {
+        id: "mock-event-rate-limited",
+        start: { dateTime: "2024-06-15T10:00:00Z", timeZone: "UTC" },
+        end: { dateTime: "2024-06-15T11:00:00Z", timeZone: "UTC" },
+        hangoutLink: mockHangoutLink,
+      },
+    });
+    calendarMock.calendar_v3.Calendar().events.patch = eventsPatchMock;
+    const testCalEvent = {
+      type: "test-event-type",
+      uid: "cal-event-uid-rate-limited",
+      title: "Test Meeting",
+      startTime: "2024-06-15T10:00:00Z",
+      endTime: "2024-06-15T11:00:00Z",
+      organizer: {
+        id: 1,
+        name: "Test Organizer",
+        email: "organizer@example.com",
+        timeZone: "UTC",
+        language: { translate: (...args: any[]) => args[0], locale: "en" },
+      },
+      attendees: [],
+      location: "Test Location",
+      calendarDescription: "Test meeting description",
+    };
+    return { run: () => calendarService.createEvent(testCalEvent, mockCredential.id), mockHangoutLink };
+  };
+
+  test("retries the hangoutLink patch when Google answers 403 rateLimitExceeded", async () => {
+    const rateLimitError = Object.assign(new Error("Rate Limit Exceeded"), {
+      code: 403,
+      errors: [{ domain: "usageLimits", reason: "rateLimitExceeded", message: "Rate Limit Exceeded" }],
+    });
+    const eventsPatchMock = vi.fn().mockRejectedValueOnce(rateLimitError).mockResolvedValueOnce({ data: {} });
+    const { run, mockHangoutLink } = buildHangoutTest(eventsPatchMock);
+
+    const result = await run();
+
+    expect(eventsPatchMock).toHaveBeenCalledTimes(2);
+    expect(result.id).toBe("mock-event-rate-limited");
+    expect(result.additionalInfo?.hangoutLink).toBe(mockHangoutLink);
+  });
+
+  test("keeps the created event when the hangoutLink patch fails with a non rate limit error", async () => {
+    const eventsPatchMock = vi
+      .fn()
+      .mockRejectedValue(Object.assign(new Error("Backend Error"), { code: 500 }));
+    const { run, mockHangoutLink } = buildHangoutTest(eventsPatchMock);
+
+    const result = await run();
+
+    expect(eventsPatchMock).toHaveBeenCalledTimes(1);
+    expect(result.id).toBe("mock-event-rate-limited");
+    expect(result.additionalInfo?.hangoutLink).toBe(mockHangoutLink);
+  });
 });
 
 describe("updateEvent", () => {
